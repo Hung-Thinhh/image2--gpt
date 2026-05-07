@@ -66,6 +66,7 @@ class OpenAIBackendAPI:
         self.user_agent = self.fp["user-agent"]
         self.device_id = self.fp["oai-device-id"]
         self.session_id = self.fp["oai-session-id"]
+        self.chatgpt_account_id = self.fp.get("chatgpt-account-id", "")
         self.pow_script_sources: list[str] = []
         self.pow_data_build = ""
         self.session = requests.Session(**proxy_settings.build_session_kwargs(
@@ -100,6 +101,8 @@ class OpenAIBackendAPI:
         })
         if self.access_token:
             self.session.headers["Authorization"] = f"Bearer {self.access_token}"
+        if self.chatgpt_account_id:
+            self.session.headers["ChatGPT-Account-Id"] = self.chatgpt_account_id
 
     def _build_fp(self) -> Dict[str, str]:
         account = account_service.get_account(self.access_token) if self.access_token else {}
@@ -118,6 +121,10 @@ class OpenAIBackendAPI:
             value = str(account.get(key) or "").strip()
             if value:
                 fp[key] = value
+        # 从账号信息中提取 chatgpt-account-id（workspace/team ID）
+        chatgpt_account_id = str(account.get("chatgpt_account_id") or "").strip()
+        if chatgpt_account_id:
+            fp["chatgpt-account-id"] = chatgpt_account_id
         fp.setdefault(
             "user-agent",
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -185,7 +192,40 @@ class OpenAIBackendAPI:
             raise RuntimeError(f"/backend-api/accounts/check failed: HTTP {response.status_code}")
         payload = response.json()
         logger.debug({"event": "backend_user_info_account_payload", "account_payload": payload})
-        return ((payload.get("accounts") or {}).get("default") or {}).get("account") or {}
+        accounts = payload.get("accounts") or {}
+        
+        best_entry = None
+        best_plan_score = -1
+        plan_scores = {"free": 0, "plus": 1, "pro": 2, "team": 3, "enterprise": 4}
+        
+        for key, entry in accounts.items():
+            if key == "default":
+                continue
+            if not isinstance(entry, dict):
+                continue
+            
+            entitlement = entry.get("entitlement") or {}
+            has_active = bool(entitlement.get("has_active_subscription"))
+            
+            account_data = entry.get("account") or {}
+            plan_type = str(account_data.get("plan_type") or "free").lower()
+            score = plan_scores.get(plan_type, 1)
+            if has_active:
+                score += 10
+                
+            if score > best_plan_score:
+                best_plan_score = score
+                best_entry = entry
+
+        if not best_entry:
+            best_entry = accounts.get("default") or {}
+
+        account = best_entry.get("account") or {}
+        # 提取 chatgpt-account-id（workspace/team 的 UUID），用于请求头
+        account_id = str(best_entry.get("account_id") or account.get("account_id") or "").strip()
+        if account_id:
+            account["chatgpt_account_id"] = account_id
+        return account
 
     def get_user_info(self) -> Dict[str, Any]:
         """获取当前 token 的账号信息。"""
@@ -203,6 +243,7 @@ class OpenAIBackendAPI:
         limits_progress = init_payload.get("limits_progress")
         limits_progress = limits_progress if isinstance(limits_progress, list) else []
         quota, restore_at, image_quota_unknown = self._extract_quota_and_restore_at(limits_progress)
+        chatgpt_account_id = str(default_account.get("chatgpt_account_id") or "").strip()
         result = {
             "email": me_payload.get("email"),
             "user_id": me_payload.get("id"),
@@ -212,6 +253,7 @@ class OpenAIBackendAPI:
             "limits_progress": limits_progress,
             "default_model_slug": init_payload.get("default_model_slug"),
             "restore_at": restore_at,
+            "chatgpt_account_id": chatgpt_account_id,
             "status": "正常" if image_quota_unknown and plan_type.lower() != "free" else ("限流" if quota == 0 else "正常"),
         }
         logger.debug({
@@ -398,10 +440,10 @@ class OpenAIBackendAPI:
         if not model:
             return "auto"
         if model == "gpt-image-2":
-            return "gpt-5-3"
+            return "gpt-5-5"
         if model == CODEX_IMAGE_MODEL:
             return model
-        return "auto"
+        return model
 
     def _image_headers(self, path: str, requirements: ChatRequirements, conduit_token: str = "", accept: str = "*/*") -> \
             Dict[str, str]:
@@ -425,13 +467,16 @@ class OpenAIBackendAPI:
         payload = {
             "action": "next",
             "fork_from_shared_post": False,
-            "parent_message_id": new_uuid(),
+            "parent_message_id": "client-created-root",
             "model": self._image_model_slug(model),
             "client_prepare_state": "success",
-            "timezone_offset_min": -480,
-            "timezone": "Asia/Shanghai",
+            "timezone_offset_min": -420,
+            "timezone": "Asia/Saigon",
             "conversation_mode": {"kind": "primary_assistant"},
-            "system_hints": ["picture_v2"],
+            "force_parallel_switch": "auto",
+            "paragen_cot_summary_display_override": "allow",
+            "system_hints": [],
+            "thinking_effort": "standard",
             "partial_query": {
                 "id": new_uuid(),
                 "author": {"role": "user"},
@@ -541,9 +586,11 @@ class OpenAIBackendAPI:
                                                                                           "parts": [prompt]}
         metadata = {
             "developer_mode_connector_ids": [],
+            "selected_connector_ids": [],
+            "selected_sync_knowledge_store_ids": [],
+            "selected_sources": [],
             "selected_github_repos": [],
             "selected_all_github_repos": False,
-            "system_hints": ["picture_v2"],
             "serialization_metadata": {"custom_symbol_offsets": []},
         }
         if references:
@@ -564,14 +611,17 @@ class OpenAIBackendAPI:
                 "content": content,
                 "metadata": metadata,
             }],
-            "parent_message_id": new_uuid(),
+            "parent_message_id": "client-created-root",
             "model": self._image_model_slug(model),
-            "client_prepare_state": "sent",
-            "timezone_offset_min": -480,
-            "timezone": "Asia/Shanghai",
+            "client_prepare_state": "success",
+            "timezone_offset_min": -420,
+            "timezone": "Asia/Saigon",
             "conversation_mode": {"kind": "primary_assistant"},
             "enable_message_followups": True,
-            "system_hints": ["picture_v2"],
+            "force_parallel_switch": "auto",
+            "paragen_cot_summary_display_override": "allow",
+            "system_hints": [],
+            "thinking_effort": "standard",
             "supports_buffering": True,
             "supported_encodings": ["v1"],
             "client_contextual_info": {
@@ -617,11 +667,25 @@ class OpenAIBackendAPI:
             author = message.get("author") or {}
             metadata = message.get("metadata") or {}
             content = message.get("content") or {}
-            if author.get("role") != "tool":
-                continue
-            if metadata.get("async_task_type") != "image_gen":
-                continue
-            if content.get("content_type") != "multimodal_text":
+            role = author.get("role")
+            content_type = content.get("content_type")
+            # Check tool messages (original format: async_task_type=image_gen)
+            is_tool_image = (
+                role == "tool"
+                and metadata.get("async_task_type") == "image_gen"
+                and content_type == "multimodal_text"
+            )
+            # Check assistant messages with multimodal_text (new format)
+            is_assistant_image = (
+                role == "assistant"
+                and content_type == "multimodal_text"
+            )
+            # Check tool messages without async_task_type but with image content
+            is_tool_with_image = (
+                role == "tool"
+                and content_type == "multimodal_text"
+            )
+            if not (is_tool_image or is_assistant_image or is_tool_with_image):
                 continue
             file_ids, sediment_ids = [], []
             for part in content.get("parts") or []:
@@ -633,19 +697,31 @@ class OpenAIBackendAPI:
                 for hit in sed_pat.findall(text):
                     if hit not in sediment_ids:
                         sediment_ids.append(hit)
-            records.append(
-                {"message_id": message_id, "create_time": message.get("create_time") or 0, "file_ids": file_ids,
-                 "sediment_ids": sediment_ids})
+            if file_ids or sediment_ids:
+                records.append(
+                    {"message_id": message_id, "create_time": message.get("create_time") or 0, "file_ids": file_ids,
+                     "sediment_ids": sediment_ids})
         return sorted(records, key=lambda item: item["create_time"])
 
     def _poll_image_results(self, conversation_id: str, timeout_secs: float = 120.0) -> tuple[list[str], list[str]]:
         """轮询 conversation，直到拿到图片文件 id 或超时。"""
         start = time.time()
         attempt = 0
+        poll_interval = 10  # Start with 10s to avoid 429
         logger.info({"event": "image_poll_start", "conversation_id": conversation_id, "timeout_secs": timeout_secs})
         while time.time() - start < timeout_secs:
             attempt += 1
-            conversation = self._get_conversation(conversation_id)
+            try:
+                conversation = self._get_conversation(conversation_id)
+            except Exception as exc:
+                error_str = str(exc)
+                if "429" in error_str:
+                    poll_interval = min(poll_interval * 2, 60)  # Exponential backoff, max 60s
+                    logger.debug({"event": "image_poll_429_backoff", "conversation_id": conversation_id,
+                                  "attempt": attempt, "next_interval": poll_interval})
+                    time.sleep(poll_interval)
+                    continue
+                raise
             file_ids, sediment_ids = [], []
             for record in self._extract_image_tool_records(conversation):
                 for file_id in record["file_ids"]:
@@ -656,6 +732,25 @@ class OpenAIBackendAPI:
                         sediment_ids.append(sediment_id)
             logger.debug({"event": "image_poll_check", "conversation_id": conversation_id, "attempt": attempt,
                           "file_ids": file_ids, "sediment_ids": sediment_ids})
+            # Debug: log all tool/assistant image messages on first successful fetch
+            if attempt <= 2:
+                mapping = conversation.get("mapping") or {}
+                for mid, node in mapping.items():
+                    msg = (node or {}).get("message") or {}
+                    author_role = (msg.get("author") or {}).get("role")
+                    if author_role in ("tool", "assistant"):
+                        content = msg.get("content") or {}
+                        ct = content.get("content_type")
+                        parts = content.get("parts") or []
+                        meta = msg.get("metadata") or {}
+                        if ct == "multimodal_text" or author_role == "tool":
+                            print(f"[POLL_MSG] role={author_role}, id={mid[:12]}, "
+                                  f"async_type={meta.get('async_task_type')}, "
+                                  f"content_type={ct}, status={msg.get('status')}, "
+                                  f"parts={len(parts)}", flush=True)
+                            for p in parts:
+                                if isinstance(p, dict) and "asset_pointer" in p:
+                                    print(f"  -> {p.get('asset_pointer')}", flush=True)
             if file_ids:
                 logger.info({"event": "image_poll_hit", "conversation_id": conversation_id, "file_ids": file_ids,
                              "sediment_ids": sediment_ids})
@@ -666,7 +761,7 @@ class OpenAIBackendAPI:
                 return [], sediment_ids
             logger.debug({"event": "image_poll_wait", "conversation_id": conversation_id,
                           "elapsed_secs": round(time.time() - start, 1)})
-            time.sleep(4)
+            time.sleep(poll_interval)
         logger.info({"event": "image_poll_timeout", "conversation_id": conversation_id, "timeout_secs": timeout_secs})
         return [], []
 
